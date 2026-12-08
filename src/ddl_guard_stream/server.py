@@ -21,6 +21,7 @@ from .runtime import DdlGuardRuntime, load_runtime_from_env
 
 _CHUNKS_PATH_RE = re.compile(r"^/api/v1/tickets/([^/]+)/chunks$")
 _STMTS_PATH_RE = re.compile(r"^/api/v1/tickets/([^/]+)/statements$")
+_RECONCILE_PATH_RE = re.compile(r"^/api/v1/tickets/([^/]+)/reconcile$")
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service and SQLite WAL liveness"},
@@ -29,12 +30,17 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {
         "method": "POST",
         "path": "/api/v1/tickets/<id>/chunks",
-        "description": "Ingest an incremental SQL byte chunk into a ticket",
+        "description": "Ingest an incremental SQL byte chunk into a ticket (idempotent by seq)",
     },
     {
         "method": "GET",
         "path": "/api/v1/tickets/<id>/statements",
-        "description": "Query approved statements, blocked operations, and checkpoint",
+        "description": "Query approved statements, blocked operations, checkpoint and resume manifest",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/tickets/<id>/reconcile",
+        "description": "Reconstruct plan from durable chunks and reconcile against approved ledger",
     },
     {
         "method": "POST",
@@ -49,6 +55,10 @@ class DdlGuardHttpServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    # Default socketserver backlog is only 5; a long ticket and a burst of short
+    # ticket requests must not overflow the accept queue into SYN retransmits
+    # (which would add ~1s connect tails and violate the short-ticket P95 budget).
+    request_queue_size = 512
 
     def __init__(self, server_address: tuple[str, int], runtime: DdlGuardRuntime) -> None:
         self.runtime = runtime
@@ -59,6 +69,9 @@ class DdlGuardRequestHandler(BaseHTTPRequestHandler):
     """JSON REST request handler for streaming SQL approval proxy."""
 
     server: DdlGuardHttpServer
+    # We always emit an explicit Content-Length, so HTTP/1.1 keep-alive is safe and
+    # avoids reconnect cost under concurrent short-ticket bursts.
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -105,6 +118,10 @@ class DdlGuardRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/table-policies":
             self._handle_update_policy(body)
+            return
+        reconcile_match = _RECONCILE_PATH_RE.match(path)
+        if reconcile_match:
+            self._handle_reconcile(reconcile_match.group(1))
             return
         match = _CHUNKS_PATH_RE.match(path)
         if match:
@@ -179,6 +196,7 @@ class DdlGuardRequestHandler(BaseHTTPRequestHandler):
                 seq=seq,
                 eof=eof,
                 rebind_active_policy=rebind,
+                encoding=encoding,
             )
         except CatalogError as exc:
             self._send_catalog_error(exc)
@@ -187,6 +205,14 @@ class DdlGuardRequestHandler(BaseHTTPRequestHandler):
             self._send_intake_error(exc)
             return
         self._send_json(HTTPStatus.OK, result)
+
+    def _handle_reconcile(self, ticket_id: str) -> None:
+        try:
+            report = self.server.runtime.reconcile_ticket(ticket_id)
+        except CatalogError as exc:
+            self._send_catalog_error(exc)
+            return
+        self._send_json(HTTPStatus.OK, {"reconciliation": report})
 
     def _handle_update_policy(self, body: dict[str, Any]) -> None:
         if "expected_revision" not in body:
@@ -256,6 +282,8 @@ class DdlGuardRequestHandler(BaseHTTPRequestHandler):
             CatalogErrorCode.ERR_OPTIMISTIC_LOCK_CONFLICT: HTTPStatus.CONFLICT,
             CatalogErrorCode.ERR_STALE_POLICY_VERSION: HTTPStatus.CONFLICT,
             CatalogErrorCode.ERR_FREEZE_WINDOW_ACTIVE: HTTPStatus.FORBIDDEN,
+            CatalogErrorCode.ERR_CHUNK_SEQ_CONFLICT: HTTPStatus.CONFLICT,
+            CatalogErrorCode.ERR_CHUNK_PAYLOAD_MISMATCH: HTTPStatus.CONFLICT,
             CatalogErrorCode.ERR_INVALID_POLICY: HTTPStatus.BAD_REQUEST,
         }
         self._send_json(status_map.get(exc.code, HTTPStatus.BAD_REQUEST), exc.to_dict())

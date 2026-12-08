@@ -15,6 +15,8 @@ class CatalogErrorCode(str, Enum):
     ERR_TICKET_NOT_FOUND = "ERR_TICKET_NOT_FOUND"
     ERR_TICKET_EXISTS = "ERR_TICKET_EXISTS"
     ERR_INVALID_POLICY = "ERR_INVALID_POLICY"
+    ERR_CHUNK_SEQ_CONFLICT = "ERR_CHUNK_SEQ_CONFLICT"
+    ERR_CHUNK_PAYLOAD_MISMATCH = "ERR_CHUNK_PAYLOAD_MISMATCH"
 
 
 class CatalogError(Exception):
@@ -218,6 +220,11 @@ class TicketCheckpoint:
     status: str = "active"
     metadata: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def next_seq(self) -> int:
+        """Sequence number of the first chunk not yet durably committed."""
+        return self.chunks_processed
+
     def to_dict(self) -> dict[str, object]:
         return {
             "ticket_id": self.ticket_id,
@@ -227,9 +234,60 @@ class TicketCheckpoint:
             "ticket_revision": self.ticket_revision,
             "bytes_processed": self.bytes_processed,
             "chunks_processed": self.chunks_processed,
+            "next_seq": self.next_seq,
             "statements_approved": self.statements_approved,
             "statements_blocked": self.statements_blocked,
             "eof_reached": self.eof_reached,
             "status": self.status,
             "metadata": dict(self.metadata),
         }
+
+
+@dataclass(frozen=True)
+class StoredChunk:
+    """Durable chunk ledger row: exact bytes, offsets, hash, and cached receipt."""
+
+    ticket_id: str
+    seq: int
+    payload: bytes
+    byte_start: int
+    byte_end: int
+    chunk_sha256: str
+    encoding: str
+    eof: bool
+    status: str
+    response: dict[str, object]
+    created_at: float
+
+    def receipt_dict(self) -> dict[str, object]:
+        return {
+            "ticket_id": self.ticket_id,
+            "seq": self.seq,
+            "ack_seq": self.seq + 1,
+            "next_seq": self.seq + 1,
+            "byte_start": self.byte_start,
+            "byte_end": self.byte_end,
+            "chunk_sha256": self.chunk_sha256,
+            "encoding": self.encoding,
+            "eof": self.eof,
+            "committed": True,
+        }
+
+
+@dataclass(frozen=True)
+class ApprovedChunkOutcome:
+    """Per-approved-candidate result inside an atomic chunk commit."""
+
+    record: ApprovedStatementRecord
+    receipt: CommitReceipt | None
+    rejection: BlockedOpRecord | None = None
+
+
+@dataclass(frozen=True)
+class ChunkCommitResult:
+    """Result of atomically persisting one chunk's effects and ack."""
+
+    checkpoint: TicketCheckpoint
+    outcomes: tuple[ApprovedChunkOutcome, ...]
+    response: dict[str, object]
+    chunk: StoredChunk

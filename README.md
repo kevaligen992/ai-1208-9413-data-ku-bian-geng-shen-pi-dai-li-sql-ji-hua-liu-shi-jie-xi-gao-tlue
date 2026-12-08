@@ -11,6 +11,8 @@ Incremental SQL execution plan stream parser and high-risk table write guard for
 - **Execution Plan FSM & Policy Shield**: Extracts metadata headers (`-- @plan_id=...`), classifies statements, resolves target tables, tracks transaction nesting, enforces table-level write permissions, DDL lock-risk ceilings, missing-`WHERE` mutation blocks, freeze windows, and policy-version validation.
 - **Quarantine & Resynchronization**: Isolates unclosed comments/literals, truncated EOF statements, SQL injection patterns, and blocked high-risk writes without poisoning subsequent statements.
 - **SQLite WAL Catalog**: Persists versioned table protection policies, optimistic-lock revisions, idempotent approved-statement commits, and per-ticket stream checkpoints.
+- **Resumable Exactly-Once Upload**: A durable `ticket_chunks` ledger stores every confirmed shard's raw bytes, SHA-256, byte span, and cached receipt in the same atomic transaction as its approvals/quarantine entries and checkpoint advance. Retrying a committed `(ticket_id, seq)` — including concurrent retries — returns the same receipt without reprocessing (effects apply once). After a process restart the live UTF-8/lexer/FSM state is rebuilt by replaying the committed byte prefix, so a cut inside a half multi-byte character or an escaped/delimited sequence resumes with approvals identical to the whole-plan run. Per-ticket processing locks keep a long ticket from blocking short-ticket approvals (short-ticket P95 stays within the 50 ms budget under contention); the HTTP listen backlog is enlarged and HTTP/1.1 keep-alive is enabled to avoid accept-queue tail stalls.
+- **Resume Reconciliation**: `GET /api/v1/tickets/<id>/statements` returns a `resume` manifest (`next_seq`, `next_byte_offset`, per-chunk hashes, `plan_sha256`); `POST /api/v1/tickets/<id>/reconcile` reconstructs the plan from the durable chunks and verifies the approved ledger matches the original text, order, indices, and byte spans.
 
 ## Quick Start
 
@@ -44,6 +46,7 @@ curl -fsS http://127.0.0.1:18312/routes
 - `GET /healthz`: Liveness and catalog health check.
 - `GET /routes`: Registered endpoint directory.
 - `POST /api/v1/tickets`: Open a new change ticket stream bound to the active policy version.
-- `POST /api/v1/tickets/<id>/chunks`: Feed raw or base64/UTF-8 SQL chunk bytes (with optional `eof=true`).
-- `GET /api/v1/tickets/<id>/statements`: Retrieve approved statements, blocked operations, and ticket checkpoint state.
+- `POST /api/v1/tickets/<id>/chunks`: Feed raw or base64/UTF-8 SQL chunk bytes (with `seq` and optional `eof=true`). Sequence `seq` is the resumable offset: an already committed `seq` replays its cached receipt (`replayed=true`) and never duplicates effects; after restart, read `ticket.chunks_processed` / the `resume.next_seq` manifest and continue from that sequence.
+- `GET /api/v1/tickets/<id>/statements`: Retrieve approved statements, blocked operations, ticket checkpoint state, and the durable `resume` manifest.
+- `POST /api/v1/tickets/<id>/reconcile`: Replay the durable chunk bytes through the parser and reconcile them against the persisted approval ledger.
 - `POST /api/v1/table-policies`: Publish a new versioned table-protection policy or toggle a freeze window using optimistic locking.

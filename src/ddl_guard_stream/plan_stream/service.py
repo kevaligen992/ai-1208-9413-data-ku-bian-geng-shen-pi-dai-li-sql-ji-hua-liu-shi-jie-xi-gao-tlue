@@ -65,6 +65,26 @@ class PlanStreamIntake:
         with self._lock:
             return ticket_id in self._states
 
+    def align_sequence(
+        self,
+        ticket_id: str,
+        *,
+        next_expected_seq: int,
+        eof_received: bool = False,
+        closed: bool = False,
+    ) -> QueueMetrics:
+        """Align the in-memory sequence gate with the durable catalog checkpoint.
+
+        Used after a process restart: the intake queue itself is ephemeral, while
+        the SQLite chunk ledger owns the authoritative resume sequence.
+        """
+        with self._lock:
+            state, queue = self._require_ticket(ticket_id)
+            state.next_expected_seq = int(next_expected_seq)
+            state.eof_received = bool(eof_received)
+            state.closed = bool(closed)
+            return self._build_metrics(state, queue)
+
     def list_tickets(self) -> list[str]:
         with self._lock:
             return sorted(self._states.keys())

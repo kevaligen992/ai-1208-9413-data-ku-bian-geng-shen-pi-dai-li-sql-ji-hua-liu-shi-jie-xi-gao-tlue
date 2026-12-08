@@ -7,16 +7,20 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from typing import Any, Callable, Sequence
 
 from .contracts import (
+    ApprovedChunkOutcome,
     ApprovedStatementRecord,
     BlockedOpRecord,
     CatalogError,
     CatalogErrorCode,
+    ChunkCommitResult,
     CommitReceipt,
     PolicySnapshot,
     PolicyUpdateRequest,
     ProtectedTableRule,
+    StoredChunk,
     TicketCheckpoint,
 )
 
@@ -343,6 +347,347 @@ class DbaCatalogStore:
                     )
             return self.get_ticket(ticket_id)
 
+    def get_chunk(self, ticket_id: str, seq: int) -> StoredChunk | None:
+        """Load a single durable chunk ledger record (with cached receipt)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ticket_chunks WHERE ticket_id = ? AND seq = ?",
+                (ticket_id, seq),
+            ).fetchone()
+            return self._row_to_chunk(row) if row is not None else None
+
+    def list_chunks(self, ticket_id: str) -> list[StoredChunk]:
+        """Return all committed chunk records for a ticket in seq order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ticket_chunks WHERE ticket_id = ? ORDER BY seq ASC",
+                (ticket_id,),
+            ).fetchall()
+            return [self._row_to_chunk(row) for row in rows]
+
+    def chunk_payload_concat(self, ticket_id: str) -> bytes:
+        """Concatenate durable chunk payloads into the original plan byte stream."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload FROM ticket_chunks WHERE ticket_id = ? ORDER BY seq ASC",
+                (ticket_id,),
+            ).fetchall()
+            return b"".join(bytes(row["payload"]) for row in rows)
+
+    def commit_chunk(
+        self,
+        *,
+        ticket_id: str,
+        seq: int,
+        payload: bytes,
+        byte_start: int,
+        byte_end: int,
+        chunk_sha256: str,
+        encoding: str,
+        eof: bool,
+        expected_revision: int,
+        bytes_delta: int,
+        plan_id: str | None,
+        rebind_policy_version: int | None,
+        approved_records: Sequence[ApprovedStatementRecord],
+        blocked_records: Sequence[BlockedOpRecord],
+        response_factory: Callable[
+            [TicketCheckpoint, tuple[ApprovedChunkOutcome, ...]],
+            dict[str, Any],
+        ],
+    ) -> ChunkCommitResult:
+        """Atomically persist one chunk's derived effects, ack row, and checkpoint.
+
+        The chunk ledger row is the exactly-once commit marker: it is inserted in
+        the same SQLite transaction as every approved/blocked row and the ticket
+        checkpoint advance. A retry of the same ``(ticket_id, seq)`` either observes
+        the committed row (via :meth:`get_chunk`) or, under cross-process racing,
+        hits the primary key and is reported as a sequence conflict.
+        """
+        with self._lock:
+            active_policy = self.get_active_policy()
+            outcomes: list[ApprovedChunkOutcome] = []
+            now = time.time()
+
+            try:
+                with self._conn:
+                    for record in approved_records:
+                        rejection = self._enforce_commit_policy(record, active_policy)
+                        if rejection is not None:
+                            self._insert_blocked_locked(rejection, now)
+                            outcomes.append(
+                                ApprovedChunkOutcome(
+                                    record=record, receipt=None, rejection=rejection
+                                )
+                            )
+                            continue
+
+                        existing = self._conn.execute(
+                            """
+                            SELECT policy_version, ticket_revision
+                            FROM approved_statements
+                            WHERE ticket_id = ? AND stmt_index = ? AND stmt_sha256 = ?
+                            """,
+                            (record.ticket_id, record.stmt_index, record.stmt_sha256),
+                        ).fetchone()
+                        if existing is not None:
+                            receipt = CommitReceipt(
+                                ticket_id=record.ticket_id,
+                                stmt_index=record.stmt_index,
+                                stmt_sha256=record.stmt_sha256,
+                                deduplicated=True,
+                                policy_version=int(existing["policy_version"]),
+                                ticket_revision=int(existing["ticket_revision"]),
+                            )
+                            outcomes.append(
+                                ApprovedChunkOutcome(record=record, receipt=receipt)
+                            )
+                            continue
+
+                        self._insert_approved_row(self._conn, record, now)
+                        self._conn.execute(
+                            """
+                            UPDATE tickets
+                            SET statements_approved = statements_approved + 1, updated_at = ?
+                            WHERE ticket_id = ?
+                            """,
+                            (now, record.ticket_id),
+                        )
+                        receipt = CommitReceipt(
+                            ticket_id=record.ticket_id,
+                            stmt_index=record.stmt_index,
+                            stmt_sha256=record.stmt_sha256,
+                            deduplicated=False,
+                            policy_version=record.policy_version,
+                            ticket_revision=record.ticket_revision,
+                        )
+                        outcomes.append(ApprovedChunkOutcome(record=record, receipt=receipt))
+
+                    for blocked in blocked_records:
+                        self._insert_blocked_locked(blocked, now)
+
+                    current = self.get_ticket(ticket_id)
+                    next_plan = plan_id if plan_id else current.plan_id
+                    next_policy_ver = (
+                        rebind_policy_version
+                        if rebind_policy_version is not None
+                        else current.bound_policy_version
+                    )
+                    next_eof = current.eof_reached or eof
+                    next_status = "completed" if next_eof else current.status
+                    cur = self._conn.execute(
+                        """
+                        UPDATE tickets
+                        SET plan_id = ?,
+                            bound_policy_version = ?,
+                            ticket_revision = ticket_revision + 1,
+                            bytes_processed = bytes_processed + ?,
+                            chunks_processed = chunks_processed + 1,
+                            eof_reached = ?,
+                            status = ?,
+                            updated_at = ?
+                        WHERE ticket_id = ? AND ticket_revision = ?
+                        """,
+                        (
+                            next_plan,
+                            next_policy_ver,
+                            bytes_delta,
+                            int(next_eof),
+                            next_status,
+                            now,
+                            ticket_id,
+                            expected_revision,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise CatalogError(
+                            CatalogErrorCode.ERR_OPTIMISTIC_LOCK_CONFLICT,
+                            f"ticket {ticket_id} expected revision {expected_revision}, "
+                            "concurrent checkpoint update detected",
+                            detail={
+                                "ticket_id": ticket_id,
+                                "expected_revision": expected_revision,
+                            },
+                        )
+
+                    checkpoint = self.get_ticket(ticket_id)
+                    outcome_tuple = tuple(outcomes)
+                    response = response_factory(checkpoint, outcome_tuple)
+                    response_json = json.dumps(response, ensure_ascii=False, default=str)
+
+                    self._conn.execute(
+                        """
+                        INSERT INTO ticket_chunks (
+                            ticket_id, seq, payload, byte_start, byte_end, chunk_sha256,
+                            encoding, eof, status, response_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?)
+                        """,
+                        (
+                            ticket_id,
+                            seq,
+                            sqlite3.Binary(payload),
+                            byte_start,
+                            byte_end,
+                            chunk_sha256,
+                            encoding,
+                            int(eof),
+                            response_json,
+                            now,
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                # A concurrent committer already owns (ticket_id, seq) or a ledger
+                # unique key; the transaction above was rolled back atomically.
+                raise CatalogError(
+                    CatalogErrorCode.ERR_CHUNK_SEQ_CONFLICT,
+                    f"chunk seq {seq} for ticket {ticket_id} conflicts with an "
+                    "already committed chunk or ledger key",
+                    detail={"ticket_id": ticket_id, "seq": seq},
+                ) from exc
+
+            stored = self.get_chunk(ticket_id, seq)
+            if stored is None:  # pragma: no cover - defensive
+                raise CatalogError(
+                    CatalogErrorCode.ERR_CHUNK_SEQ_CONFLICT,
+                    f"chunk {ticket_id}#{seq} missing after commit",
+                )
+            return ChunkCommitResult(
+                checkpoint=checkpoint,
+                outcomes=outcome_tuple,
+                response=response,
+                chunk=stored,
+            )
+
+    def _enforce_commit_policy(
+        self,
+        record: ApprovedStatementRecord,
+        active_policy: PolicySnapshot,
+    ) -> BlockedOpRecord | None:
+        """Catalog-side durability backstop mirroring the shield version/freeze rules."""
+        if record.policy_version < active_policy.policy_version:
+            return BlockedOpRecord(
+                ticket_id=record.ticket_id,
+                plan_id=record.plan_id,
+                stmt_index=record.stmt_index,
+                error_code=CatalogErrorCode.ERR_STALE_POLICY_VERSION.value,
+                reason=(
+                    f"statement policy_version {record.policy_version} is older than "
+                    f"active {active_policy.policy_version}"
+                ),
+                statement_kind=record.statement_kind,
+                target_tables=record.target_tables,
+                lock_risk_score=record.lock_risk_score,
+                policy_version=active_policy.policy_version,
+                sql_excerpt=record.sql_text[:200],
+                byte_start=record.byte_start,
+                byte_end=record.byte_end,
+            )
+        if (
+            active_policy.freeze_window_active
+            and record.statement_kind.upper() in _MUTATING_OPS
+        ):
+            return BlockedOpRecord(
+                ticket_id=record.ticket_id,
+                plan_id=record.plan_id,
+                stmt_index=record.stmt_index,
+                error_code=CatalogErrorCode.ERR_FREEZE_WINDOW_ACTIVE.value,
+                reason=f"freeze window active; mutating statement {record.statement_kind} rejected",
+                statement_kind=record.statement_kind,
+                target_tables=record.target_tables,
+                lock_risk_score=record.lock_risk_score,
+                policy_version=active_policy.policy_version,
+                sql_excerpt=record.sql_text[:200],
+                byte_start=record.byte_start,
+                byte_end=record.byte_end,
+            )
+        return None
+
+    def _insert_approved_row(
+        self, conn: sqlite3.Connection, record: ApprovedStatementRecord, now: float
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO approved_statements (
+                ticket_id, plan_id, stmt_index, stmt_sha256, statement_kind,
+                target_tables_json, lock_risk_score, policy_version,
+                ticket_revision, early_emitted, sql_text,
+                byte_start, byte_end, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.ticket_id,
+                record.plan_id,
+                record.stmt_index,
+                record.stmt_sha256,
+                record.statement_kind,
+                json.dumps(list(record.target_tables), ensure_ascii=False),
+                record.lock_risk_score,
+                record.policy_version,
+                record.ticket_revision,
+                int(record.early_emitted),
+                record.sql_text,
+                record.byte_start,
+                record.byte_end,
+                now,
+            ),
+        )
+
+    def _insert_blocked_locked(self, record: BlockedOpRecord, now: float) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO blocked_operations (
+                ticket_id, plan_id, stmt_index, error_code, reason,
+                statement_kind, target_tables_json, lock_risk_score,
+                policy_version, sql_excerpt, byte_start, byte_end, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.ticket_id,
+                record.plan_id,
+                record.stmt_index,
+                record.error_code,
+                record.reason,
+                record.statement_kind,
+                json.dumps(list(record.target_tables), ensure_ascii=False),
+                record.lock_risk_score,
+                record.policy_version,
+                record.sql_excerpt,
+                record.byte_start,
+                record.byte_end,
+                now,
+            ),
+        )
+        self._conn.execute(
+            """
+            UPDATE tickets
+            SET statements_blocked = statements_blocked + 1, updated_at = ?
+            WHERE ticket_id = ?
+            """,
+            (now, record.ticket_id),
+        )
+
+    @staticmethod
+    def _row_to_chunk(row: sqlite3.Row) -> StoredChunk:
+        try:
+            response = json.loads(row["response_json"] or "{}")
+        except (ValueError, TypeError):
+            response = {}
+        if not isinstance(response, dict):
+            response = {}
+        return StoredChunk(
+            ticket_id=str(row["ticket_id"]),
+            seq=int(row["seq"]),
+            payload=bytes(row["payload"]),
+            byte_start=int(row["byte_start"]),
+            byte_end=int(row["byte_end"]),
+            chunk_sha256=str(row["chunk_sha256"]),
+            encoding=str(row["encoding"] or "utf-8"),
+            eof=bool(row["eof"]),
+            status=str(row["status"]),
+            response=response,
+            created_at=float(row["created_at"]),
+        )
+
     def commit_approved_statement(
         self,
         record: ApprovedStatementRecord,
@@ -610,6 +955,24 @@ class DbaCatalogStore:
                         byte_end INTEGER NOT NULL,
                         created_at REAL NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS ticket_chunks (
+                        ticket_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        payload BLOB NOT NULL,
+                        byte_start INTEGER NOT NULL,
+                        byte_end INTEGER NOT NULL,
+                        chunk_sha256 TEXT NOT NULL,
+                        encoding TEXT NOT NULL DEFAULT 'utf-8',
+                        eof INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'committed',
+                        response_json TEXT NOT NULL DEFAULT '{}',
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (ticket_id, seq)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_ticket_chunks_ticket_seq
+                        ON ticket_chunks (ticket_id, seq);
                     """
                 )
                 row = self._conn.execute("SELECT id FROM policy_state WHERE id = 1").fetchone()

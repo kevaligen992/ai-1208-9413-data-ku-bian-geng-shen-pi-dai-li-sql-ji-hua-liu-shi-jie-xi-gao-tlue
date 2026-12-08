@@ -303,3 +303,8 @@ class TableWriteShield:
         if lock_risk >= 20:
             return RiskTier.MEDIUM
         return RiskTier.LOW
+
+    @classmethod
+    def tier_name_for_score(cls, lock_risk_score: int) -> str:
+        """Return the canonical risk-tier name for a persisted lock-risk score."""
+        return cls._classify_tier(lock_risk_score).value
