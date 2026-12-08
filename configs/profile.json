@@ -1,0 +1,42 @@
+{
+  "service_name": "ddl_guard_stream",
+  "stream_limits": {
+    "max_queue_bytes": 65536,
+    "max_chunk_bytes": 16384,
+    "max_pending_chunks": 256,
+    "high_watermark_ratio": 0.75
+  },
+  "policy_defaults": {
+    "policy_version": 1,
+    "max_lock_risk_score": 60,
+    "allow_early_emit_select": true,
+    "require_where_on_mutation": true,
+    "freeze_window_active": false,
+    "protected_tables": [
+      {
+        "table_name": "prod_ledger",
+        "allowed_ops": ["SELECT"],
+        "max_lock_risk": 20,
+        "require_ticket_approval": true
+      },
+      {
+        "table_name": "user_balance",
+        "allowed_ops": ["SELECT", "INSERT"],
+        "max_lock_risk": 30,
+        "require_ticket_approval": true
+      },
+      {
+        "table_name": "orders_main",
+        "allowed_ops": ["SELECT", "INSERT", "UPDATE"],
+        "max_lock_risk": 45,
+        "require_ticket_approval": false
+      },
+      {
+        "table_name": "audit_events",
+        "allowed_ops": ["SELECT", "INSERT"],
+        "max_lock_risk": 15,
+        "require_ticket_approval": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ddl-guard-stream"
+version = "0.1.0"
+description = "Incremental SQL execution plan stream parser and high-risk table write guard"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+ddl-guard-stream = "ddl_guard_stream.cli:main"

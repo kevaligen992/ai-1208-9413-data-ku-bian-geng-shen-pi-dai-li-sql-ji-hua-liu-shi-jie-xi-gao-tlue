@@ -1,0 +1,16 @@
+{
+  "ticket_id": "CHG-2026-9413",
+  "environment": "production",
+  "plans": [
+    {
+      "plan_id": "plan-orders-sync-01",
+      "description": "Routine order sync with Chinese comments, dollar-quoted trigger helper, and high-risk protected table write",
+      "sql": "-- @plan_id=plan-orders-sync-01\n-- @env=production\n-- 审批单备注：更新订单状态；分号在注释内不切分\nBEGIN;\nSELECT id, \"订单金额\" FROM orders_main WHERE status = 'pending;hold';\nUPDATE orders_main SET status = 'settled', note = 'ok''s;done' WHERE id = 10042;\n/* 外层注释 /* 嵌套注释; ALTER TABLE prod_ledger DROP COLUMN amount; */ 结束 */\nCREATE FUNCTION fn_sync_note() RETURNS text AS $fn$\nBEGIN\n  RETURN 'body;with;semicolons';\nEND;\n$fn$ LANGUAGE plpgsql;\nDELETE FROM prod_ledger;\nALTER TABLE user_balance ADD COLUMN risk_tag text;\nCOMMIT;\n"
+    },
+    {
+      "plan_id": "plan-quarantine-02",
+      "description": "Adversarial workload with missing WHERE update, SQL injection tautology, and unclosed literal recovery",
+      "sql": "-- @plan_id=plan-quarantine-02\nUPDATE orders_main SET status = 'wiped';\nSELECT id FROM orders_main WHERE id = 1 OR 1=1;\nINSERT INTO audit_events (event_type, detail) VALUES ('check', '正常中文事件');\n"
+    }
+  ]
+}
